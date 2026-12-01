@@ -69,7 +69,8 @@ def _lines(toks):
 
 def image_to_rows(data, MASS, engine=None):
     """EPMA(JEOL)の定性・簡易定量の出力画像から、定量表を読み取る。
-    戻り値: (rows, warnings)。rows は [{el, wt, sig, at}]。"""
+    戻り値: (rows, warnings, meta)。rows は [{el, wt, sig, at}]。
+    meta には、QC と解析記録のための読み取りの経過（補正した文字、推定した元素、照合結果など）を入れる。"""
     engine = engine or _ocr_engine()
     im = Image.open(io.BytesIO(data)).convert("RGB")
     W, H = im.size
@@ -81,7 +82,7 @@ def image_to_rows(data, MASS, engine=None):
     lines = _lines(_ocr(engine, panel))
     head = next((l for l in lines if any(re.search(r"mass|atom", t["t"], re.I) for t in l)), None)
     if head is None:
-        return [], ["画像の中に定量表（Element / Mass% / Atom%）を見つけられませんでした。"]
+        return [], ["画像の中に定量表（Element / Mass% / Atom%）を見つけられませんでした。"], {}
     y_head = head[0]["y"] / s1
     tot = next((l for l in lines if l[0]["y"] / s1 > y_head and any(re.search(r"tot\s*a", t["t"], re.I) for t in l)), None)
     y_tot = tot[0]["y"] / s1 if tot else H
@@ -95,7 +96,7 @@ def image_to_rows(data, MASS, engine=None):
     toks = _ocr(engine, table)
     nums = [t for t in toks if _numtok(t["t"]) is not None]
     if len(nums) < 4:
-        return [], ["定量表の数値を読み取れませんでした。"]
+        return [], ["定量表の数値を読み取れませんでした。"], {}
     # 列：数値は右揃えなので、右端の位置でまとめる
     edges = sorted(t["x2"] for t in nums)
     cols = [[edges[0]]]
@@ -106,7 +107,7 @@ def image_to_rows(data, MASS, engine=None):
             cols[-1].append(e)
     cols = [c for c in cols if len(c) >= max(2, len(nums) // 12)]
     if len(cols) < 2:
-        return [], ["定量表の列（Mass% と Atom%）を見分けられませんでした。"]
+        return [], ["定量表の列（Mass% と Atom%）を見分けられませんでした。"], {}
     col_x2 = [sum(c) / len(c) for c in cols[:2]]
     col_w = max(t["x2"] - t["x"] for t in nums) * 1.15
     # 行：等間隔に並ぶので、読めた行の間隔から抜けた行を補う
@@ -125,16 +126,24 @@ def image_to_rows(data, MASS, engine=None):
         for k in range(1, n + 1):
             rows_y.append(rows_y[-1] + step if k < n else y)
 
+    corrections = []                           # 数字として読むために置き換えた文字（元の文字列, 採用した値）
+
+    def note_fix(text):
+        v = _numtok(text)
+        if v is not None and not re.fullmatch(r"\d+\.\d+", text.strip()):
+            corrections.append((text.strip(), text.translate(_NUMFIX)))
+        return v
+
     def cell_value(y, ci):
         for t in nums:
             if abs(t["y"] - y) < d * 0.4 and abs(t["x2"] - col_x2[ci]) < table.width * 0.04:
-                return _numtok(t["t"])
+                return note_fix(t["t"])
         # 読めなかったセルは、その部分だけを切り出して読み直す
         cx0 = x0 + (col_x2[ci] - col_w) / s2 - 2
         cx1 = x0 + col_x2[ci] / s2 + 3
         cy0 = ty0 + (y - d * 0.5) / s2
         cy1 = ty0 + (y + d * 0.5) / s2
-        return _numtok(_read_cell(engine, im.crop((int(cx0), int(cy0), int(cx1), int(cy1)))))
+        return note_fix(_read_cell(engine, im.crop((int(cx0), int(cy0), int(cx1), int(cy1)))))
 
     raw, lost = [], 0
     left_edge = col_x2[0] - col_w
@@ -155,7 +164,7 @@ def image_to_rows(data, MASS, engine=None):
     if lost:
         warns.append(f"数値を読み取れなかった行が {lost} 行あります。")
     if len(raw) < 2:
-        return [], ["画像の中に定量表（Element / Mass% / Atom%）を見つけられませんでした。"]
+        return [], ["画像の中に定量表（Element / Mass% / Atom%）を見つけられませんでした。"], {}
 
     # 質量%÷原子% は原子量に比例する。この比から元素を決め、読み取りの誤りも検出する。
     ratios = [r["wt"] / r["at"] if r["at"] > 0 else None for r in raw]
@@ -178,6 +187,7 @@ def image_to_rows(data, MASS, engine=None):
             cands += [m / q for _, m in masses]
     best = max(cands, key=score) if cands else None
     rows = []
+    inferred, ratio_fail, ratio_ne, unknown_rows = [], [], [], 0
     for r_, q in zip(raw, ratios):
         el, ok = r_["ocr_el"], False
         if best and q:
@@ -186,24 +196,48 @@ def image_to_rows(data, MASS, engine=None):
             m_est = q * best
             if el in MASS and abs(MASS[el] - m_est) / MASS[el] < tol:
                 ok = True                      # 読めた元素記号が数値と矛盾しない
+                if tol >= 0.006:               # 桁が足りず、隣の元素と区別できない → 照合できていない
+                    ratio_ne.append(el)
             else:
                 e2, m = nearest(m_est)
                 if abs(m - m_est) / m < tol and tol < 0.006:
                     el, ok = e2, True          # 数値から元素が一意に決まる
+                    inferred.append(el if not r_["ocr_el"] else f"{el}（文字の読み取りは「{r_['ocr_el']}」）")
         if el is None or el not in MASS:
             warns.append(f"元素を決められない行があります（質量% {r_['wt']}、原子% {r_['at']}）。")
             el = el or "?"
+            unknown_rows += 1
         elif not ok:
             warns.append(f"{el} の行は、質量%（{r_['wt']}）と原子%（{r_['at']}）の比が原子量と合いません。数値の読み取り誤りの可能性があります。")
+            ratio_fail.append(el)
         rows.append({"el": el, "wt": r_["wt"], "sig": None, "at": r_["at"]})
     sw = sum(r["wt"] for r in rows); sa = sum(r["at"] for r in rows)
     tv = [_numtok(t["t"]) for t in (total_line or [])]; tv = [v for v in tv if v is not None]
-    tw = tv[0] if tv else 100.0
-    if abs(sw - tw) > 0.02:
+    tw = tv[0] if tv else None                 # Total を読めなかったときは 100 と仮定しない
+    if tw is not None and abs(sw - tw) > 0.02:
         warns.append(f"質量%の合計が {sw:.3f} で、表の Total（{tw:g}）と合いません。読み落としか読み取り誤りがあります。")
+    at_sum_bad = None
     if abs(sa - 100) > 0.02:
         warns.append(f"原子%の合計が {sa:.4f} で、100 になりません。読み落としか読み取り誤りがあります。")
-    dup = {r["el"] for r in rows if sum(1 for x in rows if x["el"] == r["el"]) > 1}
+        at_sum_bad = sa
+    dup = sorted({r["el"] for r in rows if sum(1 for x in rows if x["el"] == r["el"]) > 1})
     if dup:
-        warns.append("同じ元素が複数の行に割り当てられました：" + "・".join(sorted(dup)))
-    return rows, warns
+        warns.append("同じ元素が複数の行に割り当てられました：" + "・".join(dup))
+    # 補正法と規格化係数（定性スキャンからの簡易定量であることの記録）
+    panel_text = [" ".join(t["t"] for t in l) for l in lines]
+    method = next((x.strip() for x in panel_text if re.search(r"\bZAF\b|\bPRZ\b|phi", x, re.I)), None)
+    norm_f = None
+    for x in panel_text:
+        m_ = re.search(r"Norm\.?\s*F\s*=\s*([0-9.]+)", x, re.I)
+        if m_:
+            try:
+                norm_f = float(m_.group(1))
+            except ValueError:
+                pass
+    meta = {
+        "image_size": [W, H], "total_wt": tw, "total_at": tv[1] if len(tv) > 1 else None,
+        "lost": lost, "ratio_fail": ratio_fail, "ratio_not_evaluated": ratio_ne, "inferred": inferred,
+        "unknown_rows": unknown_rows, "at_sum_bad": at_sum_bad, "dup": dup,
+        "corrections": corrections, "method": method, "norm_f": norm_f,
+    }
+    return rows, warns, meta
